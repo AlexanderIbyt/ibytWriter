@@ -566,7 +566,7 @@ public methode IsVirtual(keep base, temp, counter){
 
 // Pad: prints the text $base and fills it with spaces up to $work characters.
 prepare $pBase@Text, $work@Width
-public methode Pad(_, base, work@Width, item, admin){
+public methode Pad(_, base, work@Width, counter, item, admin){
     diskPri64.padWidth: $work
     prepare $base@Text call String.StrLen(=)
 
@@ -581,7 +581,7 @@ public methode Pad(_, base, work@Width, item, admin){
         $work++
         goto Fill↑
 
-    ->Done->
+    ->Done
 }
 
 // PadLeft: prints the text $base right-aligned in a field of $work characters.

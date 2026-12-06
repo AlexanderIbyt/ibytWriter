@@ -1,4 +1,5 @@
-// ibytWriter 1.2 - writes an ibyt boot image (MyProgram.img) safely to a USB stick or into a file.
+// ibytWriter 1.3 - writes an ibyt boot image (MyProgram.img) or a UEFI program (MyProgram.efi) safely to a USB stick or into a file.
+//   .img: written as it is.   .efi: the stick gets a GPT partition table, a 64 MiB FAT32 partition and EFI/BOOT/BOOTX64.EFI.
 //
 //   ibytwriter <image>                                        list the USB drives, choose one by number, confirm with y
 //   ibytwriter <image> <drive|file> [--yes] [--allow-fixed] [--raw] [--no-wipe]
@@ -20,9 +21,10 @@ import <Mem.ibyt>
 import <Args.ibyt>
 import <Console.ibyt>
 import "Disk.ibyt"
+import "Esp.ibyt"
 
 // Defines
-private define VERSION: "Version 1.2"
+private define VERSION: "Version 1.3"
 
 // Variables
 public byte BufA[65536]               // chunk of the image (read from the image file)
@@ -32,8 +34,9 @@ public byte Nl[2]                     // the newline character (set in Start)
 
 // No single variables: switches are flag containers, all numbers live in the data container Run
 private flag mainOpt{ yes, all, list, fixed, raw, help, noWipe }   // command line switches
+private flag mainMode{ isEfi, verify }                                     // isEfi: the image is a UEFI program (.efi): a GPT stick with a FAT32 partition is built
 private flag mainTgt{ isDev }                                      // isDev: the target is a drive, not a file
-private int64 mainPri64{ imagePath, targetPath, targetOpen, imageFd, targetFd, imageSize, total, chunk, padded, dieMsg, argNo, argPtr, mountNo, umountErr, wipeNo }
+private int64 mainPri64{ imagePath, targetPath, targetOpen, imageFd, targetFd, imageSize, total, chunk, padded, dieMsg, argNo, argPtr, mountNo, umountErr, wipeNo, atPos, atBuf, atLen, atDone }
 
 
 // ErrText: writes the text in $base to the error output (stderr).
@@ -75,11 +78,13 @@ public methode Usage(base, item, admin){
 
     prepare $pBase: VERSION call Basic.Print(=)
 
-    prepare $pBase: " - writes an ibyt boot image (MyProgram.img) to a USB stick\n\n" call Basic.Print(=)
+    prepare $pBase: " - writes an ibyt boot image (MyProgram.img) or a UEFI program (MyProgram.efi) to a USB stick\n\n" call Basic.Print(=)
 
     prepare $pBase: "  ibytwriter <image>\n\n" call Basic.Print(=)
 
     prepare $pBase: "ibytWriter lists the USB drives, you choose one by number and confirm with y.\n" call Basic.Print(=)
+
+    prepare $pBase: "A .efi program (UEFI): the stick gets a GPT partition table, a 64 MiB FAT32 partition and EFI/BOOT/BOOTX64.EFI.\n" call Basic.Print(=)
 
     prepare $pBase: "Start it as root (sudo) so it may write to the drive. Everything on the chosen drive is overwritten:\n" call Basic.Print(=)
 
@@ -239,6 +244,20 @@ public methode OpenImage(_, base, temp, work, index, counter, value, admin){
         $pTemp: BufA
         prepare $base, $temp, $work@Size: 512 call Sys.ReadFull(=)
 
+        // a file that starts with "MZ" is a UEFI program (.efi): it is loaded completely and gets its own stick layout
+        $pBase: BufA
+        $work@Offset: 0
+        _: $pBase[$work]
+        compare(_ != 77) goto_true NotEfi      // 'M'
+
+        $work@Offset: 1
+        _: $pBase[$work]
+        compare(_ != 90) goto_true NotEfi      // 'Z'
+
+        call LoadEfi(=)
+        return
+
+    ->NotEfi->
         // --raw: no signature check
         compare (mainOpt.raw) goto_true Rewind
 
@@ -350,6 +369,8 @@ public methode CheckTarget(_, base, temp, work, index, counter, value, item, adm
         call HandleMounted(=)
 
     ->NotMounted->
+        compare (mainMode.isEfi) goto_true EfiFits
+
         $work: Disk.diskPub64.sectors
         $work <<: 9                          // sectors * 512 = bytes
         $value: mainPri64.imageSize
@@ -360,6 +381,13 @@ public methode CheckTarget(_, base, temp, work, index, counter, value, item, adm
 
     ->Fits->
         return
+
+    ->EfiFits->
+        $work: Disk.diskPub64.sectors
+        compare($work >= 133154) goto_true Fits
+
+        prepare $pBase@Text: "the drive is too small for a UEFI stick (the partition needs 64 MiB, the drive at least 66 MiB)"
+        call Die(=)
 
     ->NoDrive->
         // No drive: allowed as a file only if the name contains a dot (a mistyped drive name never becomes a file)
@@ -687,22 +715,279 @@ public methode Confirm(base, temp, work, counter, item, admin){
         prepare $pBase: "aborted - nothing was written"
         call Die(=)
 
-    ->NoAnswer->
+    ->NoAnswer
         prepare $pBase@Text: "no confirmation received - nothing was written (use --yes for scripts)"
         call Die(=)
 
-    ->Done->
+    ->Done
+}
+
+// LoadEfi: reads the whole .efi file into Esp.EspFile and checks that it is a 64-bit UEFI program (PE header, machine x86-64).
+public methode LoadEfi(_, base, temp, work, index, counter, value, admin){
+    mainMode.isEfi: true
+
+    $value: mainPri64.imageSize
+    compare($value <= 8388608) goto_true SizeOk
+
+    prepare $pBase@Text: "the .efi file is larger than 8 MiB"
+    call Die(=)
+
+    ->SizeOk
+        $base: mainPri64.imageFd
+        prepare 0, 0, $base
+        call Sys.Seek(=)
+
+        $base: mainPri64.imageFd
+        $pTemp: Esp.EspFile
+        $work@Size: mainPri64.imageSize
+        prepare $base, $temp, $work call Sys.ReadFull(=)
+        goto_flag carry Read
+
+        prepare $pBase@Text: "cannot read the .efi file"
+        call Die(=)
+
+    ->Read
+        Esp.espPri64.fileSize: $counter@Got
+
+        // PE signature: the offset of the PE header is stored at byte 0x3C; there "PE", 0, 0 and the machine 0x8664 (x86-64)
+        $pBase: Esp.EspFile
+        $work@Offset: 60
+        _: $pBase[$work]
+        compare(_ > 200) goto_true NotPe
+
+        $index@PeAt: _
+        _: $pBase[$index]
+        compare(_ != 80) goto_true NotPe        // 'P'
+
+        $index++
+        _: $pBase[$index]
+        compare(_ != 69) goto_true NotPe        // 'E'
+
+        $index +: 3
+        _: $pBase[$index]
+        compare(_ != 100) goto_true NotPe       // 0x64
+
+        $index++
+        _: $pBase[$index]
+        compare(_ = 134) goto_true Pe           // 0x86
+
+    ->NotPe
+        prepare $pBase@Text: "the file is not a 64-bit UEFI program (PE32+ for x86-64)"
+        call Die(=)
+
+    ->Pe
+}
+
+// WriteAt: writes mainPri64.atLen bytes from mainPri64.atBuf to the byte position mainPri64.atPos of the target.
+public methode WriteAt(_, base, temp, work, index, counter, admin){
+    $base: mainPri64.targetFd
+    $work: mainPri64.atPos
+    prepare $work, 0, $base
+    call Sys.Seek(=)
+
+    $base: mainPri64.targetFd
+    $temp: mainPri64.atBuf
+    $work: mainPri64.atLen
+    prepare $base, $temp, $work call Sys.WriteFull(=)
+    goto_flag carry Written
+
+    prepare $pBase@Text: "writing to the target failed (is the drive still plugged in?)"
+    call Die(=)
+
+    ->Written
+}
+
+// VerifyAt: reads mainPri64.atLen bytes from the byte position mainPri64.atPos of the target (in 64 KiB pieces) and
+// compares them with mainPri64.atBuf.
+public methode VerifyAt(_, base, temp, keep work, index, counter, value, item, admin){
+    mainPri64.atDone: 0
+
+    $base: mainPri64.targetFd
+    $work: mainPri64.atPos
+    prepare $work, 0, $base
+    call Sys.Seek(=)
+
+    ->Next->
+        // piece = the rest, at most 65536 bytes
+        $work: mainPri64.atLen
+        $value: mainPri64.atDone
+        compare($value >= $work) goto_true Done
+
+        $work -: $value
+        compare($work <= 65536) goto_true Piece
+
+        $work: 65536
+
+    ->Piece
+        mainPri64.chunk: $work
+
+        $base: mainPri64.targetFd
+        $pTemp: BufB
+        prepare $base, $temp, $work call Sys.ReadFull(=)
+
+        compare($counter@Got = mainPri64.chunk) goto_true Got
+
+        prepare $pBase@Text: "verification failed: the target is shorter than expected"
+        call Die(=)
+
+    ->Got
+        $base: mainPri64.atBuf
+        $value: mainPri64.atDone
+        $pBase +: $value
+        $pTemp: BufB
+        $work: mainPri64.chunk
+        prepare $base, $temp, $work@Chunk call Mem.Compare(=)
+        goto_flag carry Same
+
+        prepare $pBase@Text: "verification failed: the target differs from what was written"
+        call Die(=)
+
+    ->Same
+        $value: mainPri64.atDone
+        $work: mainPri64.chunk
+        $value +: $work
+        mainPri64.atDone: $value
+        goto Next↑
+
+    ->Done
+}
+
+// Part: runs WriteAt, or VerifyAt when the flag mainMode.verify is set.
+public methode Part(_, base, temp, work, index, counter, value, item, admin){
+    compare (mainMode.verify) goto_true Check
+
+    call WriteAt(=)
+    return
+
+    ->Check
+        call VerifyAt(=)
+}
+
+// EfiParts: the five parts of a UEFI stick (written, later read back and compared): GPT (LBA 0 to 33), partition start
+// (boot sector, FATs, directories), the file, the backup of the partition entries and the backup GPT header.
+public methode EfiParts(_, base, temp, work, index, counter, value, item, admin){
+    $value: Esp.espPri64.totalSectors
+
+    mainPri64.atPos: 0
+    $pTemp: Esp.EspGpt
+    mainPri64.atBuf: $temp
+    mainPri64.atLen: 17408
+    call Part(=)
+
+    mainPri64.atPos: 1048576
+    $pTemp: Esp.EspMeta
+    mainPri64.atBuf: $temp
+    mainPri64.atLen: 1066496
+    call Part(=)
+
+    // the file starts at partition sector 2083 (= disk sector 4131); the length is rounded up to full sectors
+    mainPri64.atPos: 2115072
+    $pTemp: Esp.EspFile
+    mainPri64.atBuf: $temp
+    $work: Esp.espPri64.fileSectors
+    $work <<: 9
+    mainPri64.atLen: $work
+    call Part(=)
+
+    // backup of the partition entries: the 32 sectors in front of the last sector
+    $value: Esp.espPri64.totalSectors
+    $value -: 33
+    $value <<: 9
+    mainPri64.atPos: $value
+    $pTemp: Esp.EspGpt
+    $pTemp +: 1024
+    mainPri64.atBuf: $temp
+    mainPri64.atLen: 16384
+    call Part(=)
+
+    $value: Esp.espPri64.totalSectors
+    $value--
+    $value <<: 9
+    mainPri64.atPos: $value
+    $pTemp: Esp.EspBak
+    mainPri64.atBuf: $temp
+    mainPri64.atLen: 512
+    call Part(=)
+}
+
+// WriteEfi: builds the UEFI stick in memory (Esp.Build) and writes its five parts to the target.
+public methode WriteEfi(_, base, temp, work, index, counter, value, unit, item, admin){
+    // size of the target in sectors: the drive, or the smallest size for a file
+    Esp.espPri64.totalSectors: 133154
+    compare (mainTgt.isDev) goto_flag not_carry Sized
+
+    $value: Disk.diskPub64.sectors
+    Esp.espPri64.totalSectors: $value
+
+    ->Sized
+    call Esp.Build(=)
+
+    $base: mainPri64.targetOpen
+    $work@Flags: 1                             // O_WRONLY
+    compare (mainTgt.isDev) goto_true OpenIt
+
+    $work@Flags: 65                            // file: O_WRONLY | O_CREAT
+
+    ->OpenIt
+        prepare $work@Flags, 420, $base@Path
+        call Sys.Open(=)
+        goto_flag carry Opened
+
+        prepare $pBase@Text: "cannot open the target for writing (permission? try sudo)"
+        call Die(=)
+
+    ->Opened
+        mainPri64.targetFd: $counter@Fd
+        mainMode.verify: false
+        call EfiParts(=)
+
+        $value: Esp.espPri64.fileSize
+        mainPri64.total: $value
+
+        $base: mainPri64.targetFd
+        prepare $base
+        call Sys.Fsync(=)
+
+        $base: mainPri64.targetFd
+        prepare $base
+        call Sys.Close(=)
+}
+
+// VerifyEfi: reads the five parts back from the target and compares them with the buffers.
+public methode VerifyEfi(_, base, temp, work, index, counter, value, item, admin){
+    $base: mainPri64.targetOpen
+    prepare 0, 0, $base
+    call Sys.Open(=)
+    goto_flag carry Opened
+
+    prepare $pBase@Text: "cannot reopen the target for verification"
+    call Die(=)
+
+    ->Opened
+        mainPri64.targetFd: $counter@Fd
+        mainMode.verify: true
+        call EfiParts(=)
+
+        $base: mainPri64.targetFd
+        prepare $base
+        call Sys.Close(=)
 }
 
 // WriteImage: copies the image in 64 KiB chunks to the target (padded to full sectors) and secures it with fsync.
-public methode WriteImage(base, temp, work, index, counter, value, admin){
+public methode WriteImage(base, temp, work, index, counter, value, unit, item, admin){
+    compare (mainMode.isEfi) goto_flag not_carry Plain
+
+    call WriteEfi(=)
+    return
+
+    ->Plain
     $base: mainPri64.targetOpen
     $work@Flags: 1                             // O_WRONLY
     compare (mainTgt.isDev) goto_true OpenIt
 
     $work@Flags: 65                            // Datei: O_WRONLY | O_CREAT
 
-    ->OpenIt->
+    ->OpenIt
         // access rights 420 = 0644 octal
         prepare $work@Flags, 420, $base@Path
         call Sys.Open(=)
@@ -711,7 +996,7 @@ public methode WriteImage(base, temp, work, index, counter, value, admin){
         prepare $pBase: "cannot open the target for writing (permission? try sudo)"
         call Die(=)
 
-    ->Opened->
+    ->Opened
         mainPri64.targetFd: $counter@Fd
         mainPri64.total: 0
 
@@ -725,7 +1010,7 @@ public methode WriteImage(base, temp, work, index, counter, value, admin){
         prepare $pBase: "cannot read the image file"
         call Die(=)
 
-    ->Got->
+    ->Got
         // 0 bytes = end of the image
         compare($counter@Got = 0) goto_true Finished
 
@@ -752,14 +1037,14 @@ public methode WriteImage(base, temp, work, index, counter, value, admin){
         prepare $pBase: "writing to the target failed (is the drive still plugged in?)"
         call Die(=)
 
-    ->Written->
+    ->Written
         $value: mainPri64.total
         $work: mainPri64.chunk
         $value +: $work
         mainPri64.total: $value
         goto Next↑
 
-    ->Finished->
+    ->Finished
         $base: mainPri64.targetFd
         prepare $base
         call Sys.Fsync(=)
@@ -771,6 +1056,12 @@ public methode WriteImage(base, temp, work, index, counter, value, admin){
 
 // VerifyImage: reads the target back and compares it byte by byte with the image.
 public methode VerifyImage(_, base, temp, work, index, counter, value, item, admin){
+    compare (mainMode.isEfi) goto_flag not_carry Plain
+
+    call VerifyEfi(=)
+    return
+
+    ->Plain
     $base: mainPri64.targetOpen
     prepare 0, 0, $base
     call Sys.Open(=)
@@ -779,7 +1070,7 @@ public methode VerifyImage(_, base, temp, work, index, counter, value, item, adm
     prepare $pBase: "cannot reopen the target for verification"
     call Die(=)
 
-    ->Opened->
+    ->Opened
         mainPri64.targetFd: $counter@Fd
         $base: mainPri64.imageFd
         prepare 0, 0, $base
@@ -809,7 +1100,7 @@ public methode VerifyImage(_, base, temp, work, index, counter, value, item, adm
         prepare $pBase: "verification failed: the target is shorter than the image"
         call Die(=)
 
-    ->SameLength->
+    ->SameLength
         // compare both chunks
         $pBase: BufA
         $pTemp: BufB
@@ -820,14 +1111,14 @@ public methode VerifyImage(_, base, temp, work, index, counter, value, item, adm
         prepare $pBase: "verification failed: the target differs from the image"
         call Die(=)
 
-    ->Same->
+    ->Same
         $value: mainPri64.total
         $work: mainPri64.chunk
         $value +: $work
         mainPri64.total: $value
         goto Next↑
 
-    ->Done->
+    ->Done
         $base: mainPri64.targetFd
         prepare $base
         call Sys.Close(=)
@@ -845,7 +1136,7 @@ public methode ReadAnswer(_, focus base, temp, work, focus counter, item, admin)
         prepare $pBase@Text: "no input received - nothing was written"
         call Die(=)
 
-    ->Got->
+    ->Got
         prepare $base@Text call String.StrTrimEnd(=)
 
         prepare $base call String.StrSkipSpace(=)
@@ -896,7 +1187,7 @@ public methode SelectDrive(_, base, temp, work, index, counter, value, item, adm
         $index++
         goto Digits↑
 
-    ->Number->
+    ->Number
         compare($counter@Len > 3) goto_true Bad
 
         // convert the text to a number and check it against the number of listed drives (1..count)
@@ -915,12 +1206,12 @@ public methode SelectDrive(_, base, temp, work, index, counter, value, item, adm
         mainPri64.targetPath: $base
         return
 
-    ->Bad->
+    ->Bad
         prepare $pBase@Text: "That is not one of the listed numbers.\n" call Basic.Print(=)
 
         goto Ask↑
 
-    ->Quit->
+    ->Quit
         call Aborted(=)
 }
 
@@ -960,7 +1251,7 @@ public methode ConfirmWrite(_, base, temp, work, counter, item, admin){
 
         prepare $pBase: Disk.Text call Basic.Print(=)
 
-    ->NoModel->
+    ->NoModel
         prepare $pBase@Text: ")\n" call Basic.Print(=)
 
         prepare $pBase: "Everything on this drive will be erased. Continue? (y/n): " call Basic.Print(=)
@@ -975,10 +1266,20 @@ public methode ConfirmWrite(_, base, temp, work, counter, item, admin){
 
         compare(_ = 89) goto_true Yes          // Y
 
-    ->No->
+    ->No
         call Aborted(=)
 
-    ->Yes->
+    ->Yes
+}
+
+// BootHint: for a UEFI stick: choose the UEFI entry of the stick, not the legacy (CSM) one.
+public methode BootHint(base, item, admin){
+    compare (mainMode.isEfi) goto_true Efi
+
+    return
+
+    ->Efi
+        prepare $pBase@Text: "UEFI stick: in the boot menu choose the entry of the stick that starts with UEFI (not Legacy/CSM). Secure Boot must be off.\n" call Basic.Print(=)
 }
 
 // Start: parses the command line, then lists the drives (--list), shows the help, or writes the image.
@@ -991,7 +1292,7 @@ Start{
     prepare $pBase@Text: "cannot read the command line"
     call Die(=)
 
-    ->ArgsOk->
+    ->ArgsOk
         // parse the switches and the paths
         call ParseArgs(=)
 
@@ -1002,19 +1303,19 @@ Start{
 
         prepare $base@Code: 0 call Sys.Exit(=)
 
-    ->NoHelp->
+    ->NoHelp
         // --list: show the drives and end
         compare (mainOpt.list) goto_flag not_carry NoList
 
         Disk.diskDk.listAll: false
         compare (mainOpt.all) goto_flag not_carry ListNarrow
         Disk.diskDk.listAll: true
-        ->ListNarrow->
+        ->ListNarrow
         call Disk.List(=)
 
         prepare $base@Code: 0 call Sys.Exit(=)
 
-    ->NoList->
+    ->NoList
         // no image given: show the usage and the drive list, exit code 1
         $value: mainPri64.imagePath
         compare($value != 0) goto_true HaveImage
@@ -1026,7 +1327,7 @@ Start{
 
         prepare $base@Code: 1 call Sys.Exit(=)
 
-    ->HaveImage->
+    ->HaveImage
         $value: mainPri64.targetPath
         compare($value != 0) goto_true HaveTarget
 
@@ -1053,14 +1354,14 @@ Start{
         Disk.diskDk.listAll: false
         compare (mainOpt.all) goto_flag not_carry ListNarrow2
         Disk.diskDk.listAll: true
-        ->ListNarrow2->
+        ->ListNarrow2
         call Disk.List(=)
         goto_flag carry Listed
 
         prepare $pBase@Text: "cannot read /sys/block"
         call Die(=)
 
-    ->Listed->
+    ->Listed
         // no drive found: nothing to do
         $value: Disk.diskPub64.listCount
         compare($value != 0) goto_true HaveDrives
@@ -1069,7 +1370,7 @@ Start{
 
         prepare $base: 1 call Sys.Exit(=)
 
-    ->HaveDrives->
+    ->HaveDrives
         // choose a drive, check it, confirm, clear the ends, write, verify
         call SelectDrive(=)
 
@@ -1094,9 +1395,11 @@ Start{
 
         prepare $pBase: "The stick is bootable now. Remove it safely, plug it into the PC and choose it in the boot menu.\n" call Basic.Print(=)
 
+        call BootHint(=)
+
         exit
 
-    ->HaveTarget->
+    ->HaveTarget
         // target given on the command line: the same steps, with the summary and the typed confirmation
         call OpenImage(=)
 
@@ -1119,4 +1422,5 @@ Start{
 
         prepare $pBase: " bytes written and verified.\n" call Basic.Print(=)
 
+        call BootHint(=)
 }

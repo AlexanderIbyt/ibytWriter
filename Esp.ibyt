@@ -1,0 +1,585 @@
+// Esp.ibyt - builds a UEFI start stick: GPT partition table + one FAT32 partition (ESP) holding EFI/BOOT/BOOTX64.EFI.
+//
+// Layout of the target (512-byte sectors):
+//   LBA 0            protective MBR
+//   LBA 1            GPT header, LBA 2..33 partition entries (128 entries of 128 bytes)
+//   LBA 2048..       the EFI system partition, 64 MiB, FAT32 with 1 sector per cluster
+//                    (32 reserved sectors, 2 FATs of 1024 sectors, then the data area)
+//   last 33 sectors  backup of the partition entries and the backup GPT header
+// Cluster 2 = root directory, 3 = directory EFI, 4 = directory BOOT, from 5 on the file BOOTX64.EFI.
+// The module only fills memory (buffers); Main.ibyt writes the buffers to the target and checks them again.
+//
+// Order: Esp.Build (fills EspGpt, EspMeta, EspBak) - Main writes EspGpt, EspMeta, EspFile (padded), the entries and EspBak.
+
+private define PART_START: 2048             // first sector of the partition
+private define PART_SECTORS: 131072         // 64 MiB
+private define FAT_SECTORS: 1024            // sectors of one FAT
+private define RESERVED: 32                 // reserved sectors before the first FAT
+private define GPT_SECTORS: 34              // LBA 0 .. 33
+public define EFI_META_SECTORS: 2083        // partition sectors before the file: 32 + 2 * 1024 + 3 directory sectors
+public define EFI_MIN_SECTORS: 133154       // smallest target in sectors (partition + GPT and its backup)
+public define EFI_FILE_MAX: 8388608         // largest BOOTX64.EFI (8 MiB)
+
+public byte EspGpt[17408]                   // LBA 0 .. 33
+public byte EspMeta[1066496]                // partition sectors 0 .. 2082 (boot sector, FSInfo, FATs, root dir, EFI dir, BOOT dir)
+public byte EspFile[8389120]                // the .efi file, read by Main.ibyt (with room to pad to a full sector)
+public byte EspBak[512]                     // backup GPT header
+public byte EspRandom[48]                   // random bytes for the GUIDs and the volume serial number
+public byte EspName[16]                     // temporary text
+
+public int64 espPri64{ totalSectors, fileSize, fileSectors, buffer, offset, number, count, crc, start, length, pad1, pad2 }
+
+// PutN: stores the number $value as $unit bytes (little-endian) at the position $work of the buffer $base.
+prepare $pBase@Buffer, $work@Offset, $value@Number, $unit@Size
+public methode PutN(base, work, value, unit, counter){
+    ->Next->
+        compare($unit = 0) goto_true Done
+
+        $counter: $value
+        $counter &: 255
+        $pBase[$work]: $counter
+        $work++
+        $value >>: 8
+        $unit--
+        goto Next↑
+
+    ->Done
+}
+
+// PutText: copies the $unit characters of the text $temp to the position $work of the buffer $base.
+prepare $pBase@Buffer, $pTemp@Text, $work@Offset, $unit@Size
+public methode PutText(base, temp, work, unit, index, counter){
+    $index: 0
+
+    ->Next->
+        compare($index >= $unit) goto_true Done
+
+        _: $pTemp[$index]
+        $counter: _
+        $counter &: 255
+        $pBase[$work]: $counter
+        $work++
+        $index++
+        goto Next↑
+
+    ->Done
+}
+
+// Crc32: CRC-32 (the one GPT uses) over $work bytes at $base. Result: $counter.
+prepare $pBase@Buffer, $work@Size
+public methode Crc32(base, work, value, unit, index, focus counter){
+    $counter: 0xFFFFFFFF
+    $index: 0
+
+    ->Byte->
+        compare($index >= $work) goto_true Done
+
+        _: $pBase[$index]
+        $value: _
+        $value &: 255
+        $counter ^: $value
+        $unit: 8
+
+    ->Bit->
+        $value: $counter
+        $value &: 1
+        $counter >>: 1
+        compare($value = 0) goto_true Even
+
+        $counter ^: 0xEDB88320
+
+    ->Even
+        $unit--
+        compare($unit != 0) goto_true Bit↑
+
+        $index++
+        goto Byte↑
+
+    ->Done
+        $counter ^: 0xFFFFFFFF
+}
+
+// CopyBytes: copies $unit bytes from $temp to $base.
+prepare $pBase@Target, $pTemp@Source, $unit@Size
+public methode CopyBytes(base, temp, unit, index, counter){
+    $index: 0
+
+    ->Next->
+        compare($index >= $unit) goto_true Done
+
+        _: $pTemp[$index]
+        $counter: _
+        $counter &: 255
+        $pBase[$index]: $counter
+        $index++
+        goto Next↑
+
+    ->Done
+}
+
+// PutMeta: stores $value as $unit bytes at the position $work of EspMeta.
+prepare $work@Offset, $value@Number, $unit@Size
+public methode PutMeta(base, work, value, unit, counter){
+    $pBase: EspMeta
+    prepare $pBase, $work, $value, $unit
+    call PutN(=)
+}
+
+// PutGpt: stores $value as $unit bytes at the position $work of EspGpt.
+prepare $work@Offset, $value@Number, $unit@Size
+public methode PutGpt(base, work, value, unit, counter){
+    $pBase: EspGpt
+    prepare $pBase, $work, $value, $unit
+    call PutN(=)
+}
+
+// Dir: writes one 32-byte directory entry at the position $work of EspMeta: the 11-character name at $temp,
+// the attribute $unit, the first cluster $value and the file size in espPri64.length. Date: 2026-01-01.
+prepare $work@Offset, $pTemp@Name, $unit@Attribute, $value@Cluster
+public methode Dir(base, work, temp, unit, value, index, counter){
+    espPri64.offset: $work
+    espPri64.start: $unit
+    espPri64.count: $value
+
+    $pBase: EspMeta
+    $unit: 11
+    prepare $pBase, $pTemp, $work, $unit
+    call PutText(=)
+
+    $work: espPri64.offset
+    $work +: 11
+    $value: espPri64.start
+    $unit: 1
+    prepare $work, $value, $unit
+    call PutMeta(=)
+
+    // 0x5C21 = 1 January 2026: created (16), accessed (18), written (24)
+    $work: espPri64.offset
+    $work +: 16
+    $value: 0x5C21
+    $unit: 2
+    prepare $work, $value, $unit
+    call PutMeta(=)
+
+    $work: espPri64.offset
+    $work +: 18
+    $value: 0x5C21
+    $unit: 2
+    prepare $work, $value, $unit
+    call PutMeta(=)
+
+    $work: espPri64.offset
+    $work +: 24
+    $value: 0x5C21
+    $unit: 2
+    prepare $work, $value, $unit
+    call PutMeta(=)
+
+    // first cluster: high word (20) and low word (26)
+    $work: espPri64.offset
+    $work +: 20
+    $value: espPri64.count
+    $value >>: 16
+    $unit: 2
+    prepare $work, $value, $unit
+    call PutMeta(=)
+
+    $work: espPri64.offset
+    $work +: 26
+    $value: espPri64.count
+    $unit: 2
+    prepare $work, $value, $unit
+    call PutMeta(=)
+
+    $work: espPri64.offset
+    $work +: 28
+    $value: espPri64.length
+    $unit: 4
+    prepare $work, $value, $unit
+    call PutMeta(=)
+}
+
+// FatTable: writes one FAT (at the position $work of EspMeta): the entries 0 to 4 and the chain of the file from cluster 5.
+prepare $work@Offset
+public methode FatTable(base, work, value, unit, index, counter){
+    espPri64.offset: $work
+
+    $work: espPri64.offset
+    $value: 0x0FFFFFF8
+    $unit: 4
+    prepare $work, $value, $unit
+    call PutMeta(=)
+
+    // clusters 1 to 4 (1 is unused, 2 = root, 3 = EFI, 4 = BOOT): end of chain
+    $index: 1
+
+    ->Fixed->
+        $work: $index
+        $work <<: 2
+        $work +: espPri64.offset
+        espPri64.number: $index
+        $value: 0x0FFFFFFF
+        $unit: 4
+        prepare $work, $value, $unit
+        call PutMeta(=)
+
+        $index: espPri64.number
+        $index++
+        compare($index <= 4) goto_true Fixed↑
+
+    // the file: cluster 5 + n points to the next one, the last one ends the chain
+    $index: 0
+
+    ->Chain->
+        compare($index >= espPri64.fileSectors) goto_true Done
+
+        espPri64.number: $index
+        $work: $index
+        $work +: 5
+        $value: $work
+        $value++
+        $work <<: 2
+        $work +: espPri64.offset
+        $index++
+        compare($index < espPri64.fileSectors) goto_true NotLast
+
+        $value: 0x0FFFFFFF
+
+        ->NotLast
+        $unit: 4
+        prepare $work, $value, $unit
+        call PutMeta(=)
+
+        $index: espPri64.number
+        $index++
+        goto Chain↑
+
+    ->Done
+}
+
+// BootSector: writes the FAT32 boot sector and the FSInfo sector (and their copies in sectors 6 and 7) into EspMeta.
+// The volume serial number comes from the first 4 random bytes.
+public methode BootSector(base, work, temp, value, unit, index, counter){
+    prepare $work: 0, $value: 0x9058EB, $unit: 3 call PutMeta(=)
+    $pBase: EspMeta
+    $work: 3
+    $pTemp: "MSWIN4.1"
+    $unit: 8
+    prepare $pBase, $pTemp, $work, $unit
+    call PutText(=)
+    prepare $work: 11, $value: 512, $unit: 2 call PutMeta(=)
+    prepare $work: 13, $value: 1, $unit: 1 call PutMeta(=)
+    prepare $work: 14, $value: 32, $unit: 2 call PutMeta(=)
+    prepare $work: 16, $value: 2, $unit: 1 call PutMeta(=)
+    prepare $work: 21, $value: 248, $unit: 1 call PutMeta(=)
+    prepare $work: 24, $value: 32, $unit: 2 call PutMeta(=)
+    prepare $work: 26, $value: 64, $unit: 2 call PutMeta(=)
+    prepare $work: 28, $value: PART_START, $unit: 4 call PutMeta(=)
+    prepare $work: 32, $value: PART_SECTORS, $unit: 4 call PutMeta(=)
+    prepare $work: 36, $value: FAT_SECTORS, $unit: 4 call PutMeta(=)
+    prepare $work: 44, $value: 2, $unit: 4 call PutMeta(=)
+    prepare $work: 48, $value: 1, $unit: 2 call PutMeta(=)
+    prepare $work: 50, $value: 6, $unit: 2 call PutMeta(=)
+    prepare $work: 64, $value: 128, $unit: 1 call PutMeta(=)
+    prepare $work: 66, $value: 41, $unit: 1 call PutMeta(=)
+
+    // volume serial number
+    $pTemp: EspRandom
+    _: $pTemp[0]
+    $value: _
+    $value &: 255
+    $work: 67
+    $unit: 1
+    prepare $work, $value, $unit
+    call PutMeta(=)
+
+    $pTemp: EspRandom
+    _: $pTemp[1]
+    $value: _
+    $value &: 255
+    $work: 68
+    $unit: 1
+    prepare $work, $value, $unit
+    call PutMeta(=)
+
+    $pTemp: EspRandom
+    _: $pTemp[2]
+    $value: _
+    $value &: 255
+    $work: 69
+    $unit: 1
+    prepare $work, $value, $unit
+    call PutMeta(=)
+
+    $pTemp: EspRandom
+    _: $pTemp[3]
+    $value: _
+    $value &: 255
+    $work: 70
+    $unit: 1
+    prepare $work, $value, $unit
+    call PutMeta(=)
+
+    $pBase: EspMeta
+    $work: 71
+    $pTemp: "IBYT BOOT  "
+    $unit: 11
+    prepare $pBase, $pTemp, $work, $unit
+    call PutText(=)
+
+    $pBase: EspMeta
+    $work: 82
+    $pTemp: "FAT32   "
+    $unit: 8
+    prepare $pBase, $pTemp, $work, $unit
+    call PutText(=)
+    prepare $work: 510, $value: 43605, $unit: 2 call PutMeta(=)
+
+    // FSInfo sector (sector 1): signatures, number of free clusters and the next free cluster unknown
+    prepare $work: 512, $value: 0x41615252, $unit: 4 call PutMeta(=)
+    prepare $work: 996, $value: 0x61417272, $unit: 4 call PutMeta(=)
+    prepare $work: 1000, $value: 0xFFFFFFFF, $unit: 4 call PutMeta(=)
+    prepare $work: 1004, $value: 0xFFFFFFFF, $unit: 4 call PutMeta(=)
+    prepare $work: 1020, $value: 0xAA550000, $unit: 4 call PutMeta(=)
+
+    // copies: boot sector to sector 6 (offset 3072), FSInfo to sector 7 (offset 3584)
+    $pBase: EspMeta
+    $pBase +: 3072
+    $pTemp: EspMeta
+    $unit: 1024
+    prepare $pBase, $pTemp, $unit
+    call CopyBytes(=)
+}
+
+// PutHdr: stores $value as $unit bytes at the position $work of the GPT header buffer espPri64.buffer.
+prepare $work@Offset, $value@Number, $unit@Size
+public methode PutHdr(base, work, value, unit, counter){
+    $base: espPri64.buffer
+    prepare $pBase, $work, $value, $unit
+    call PutN(=)
+}
+
+// GptHeader: fills the 92-byte GPT header at espPri64.buffer. Own LBA = espPri64.start, other header = espPri64.length,
+// first entry LBA = espPri64.count. The CRC of the partition entries is in espPri64.crc.
+public methode GptHeader(base, work, temp, value, unit, index, counter){
+    $base: espPri64.buffer
+    $work: 0
+    $pTemp: "EFI PART"
+    $unit: 8
+    prepare $pBase, $pTemp, $work, $unit
+    call PutText(=)
+
+    prepare $work: 8, $value: 0x00010000, $unit: 4 call PutHdr(=)
+    prepare $work: 12, $value: 92, $unit: 4 call PutHdr(=)
+    prepare $work: 16, $value: 0, $unit: 4 call PutHdr(=)
+    prepare $work: 20, $value: 0, $unit: 4 call PutHdr(=)
+
+    $work: 24
+    $value: espPri64.start
+    $unit: 8
+    prepare $work, $value, $unit
+    call PutHdr(=)
+
+    $work: 32
+    $value: espPri64.length
+    $unit: 8
+    prepare $work, $value, $unit
+    call PutHdr(=)
+
+    prepare $work: 40, $value: 34, $unit: 8 call PutHdr(=)
+
+    // last usable sector: 34 sectors before the end (backup entries and header)
+    $work: 48
+    $value: espPri64.totalSectors
+    $value -: 34
+    $unit: 8
+    prepare $work, $value, $unit
+    call PutHdr(=)
+
+    // disk GUID: random bytes 20 to 35
+    $base: espPri64.buffer
+    $pBase +: 56
+    $pTemp: EspRandom
+    $pTemp +: 20
+    $unit: 16
+    prepare $pBase, $pTemp, $unit
+    call CopyBytes(=)
+
+    $work: 72
+    $value: espPri64.count
+    $unit: 8
+    prepare $work, $value, $unit
+    call PutHdr(=)
+
+    prepare $work: 80, $value: 128, $unit: 4 call PutHdr(=)
+    prepare $work: 84, $value: 128, $unit: 4 call PutHdr(=)
+
+    $work: 88
+    $value: espPri64.crc
+    $unit: 4
+    prepare $work, $value, $unit
+    call PutHdr(=)
+
+    // header CRC (computed with the CRC field = 0)
+    $base: espPri64.buffer
+    $work: 92
+    prepare $pBase, $work
+    call Crc32(=)
+
+    $value: $counter
+    $work: 16
+    $unit: 4
+    prepare $work, $value, $unit
+    call PutHdr(=)
+}
+
+// Gpt: builds the protective MBR (LBA 0), the partition entry (LBA 2), the primary header (LBA 1) in EspGpt and the backup header in EspBak.
+public methode Gpt(base, work, temp, value, unit, index, counter){
+    // protective MBR: one partition of type 0xEE from LBA 1 up to the end of the disk (at most 0xFFFFFFFF sectors)
+    prepare $work: 446, $value: 0x00020000, $unit: 4 call PutGpt(=)
+    prepare $work: 450, $value: 0xEE, $unit: 1 call PutGpt(=)
+    prepare $work: 451, $value: 0xFFFFFF, $unit: 3 call PutGpt(=)
+    prepare $work: 454, $value: 1, $unit: 4 call PutGpt(=)
+
+    $value: espPri64.totalSectors
+    $value--
+    compare($value <= 0xFFFFFFFF) goto_true SizeOk
+
+    $value: 0xFFFFFFFF
+
+    ->SizeOk
+    $work: 458
+    $unit: 4
+    prepare $work, $value, $unit
+    call PutGpt(=)
+    prepare $work: 510, $value: 0xAA55, $unit: 2 call PutGpt(=)
+
+    // partition entry 0 at byte 1024: type = EFI system partition, unique GUID = random bytes 4 to 19
+    prepare $work: 1024, $value: 0x11D2F81FC12A7328, $unit: 8 call PutGpt(=)
+    prepare $work: 1032, $value: 0x3BC93EC9A0004BBA, $unit: 8 call PutGpt(=)
+
+    $pBase: EspGpt
+    $pBase +: 1040
+    $pTemp: EspRandom
+    $pTemp +: 4
+    $unit: 16
+    prepare $pBase, $pTemp, $unit
+    call CopyBytes(=)
+
+    // GUID version 4 (byte 6) and variant (byte 8)
+    $pBase: EspGpt
+    $work: 1046
+    _: $pBase[$work]
+    $value: _
+    $value &: 0x0F
+    $value |: 0x40
+    $unit: 1
+    prepare $work, $value, $unit
+    call PutGpt(=)
+
+    $pBase: EspGpt
+    $work: 1048
+    _: $pBase[$work]
+    $value: _
+    $value &: 0x3F
+    $value |: 0x80
+    $unit: 1
+    prepare $work, $value, $unit
+    call PutGpt(=)
+
+    prepare $work: 1056, $value: PART_START, $unit: 8 call PutGpt(=)
+    prepare $work: 1064, $value: 133119, $unit: 8 call PutGpt(=)
+
+    // CRC of the 128 entries (16384 bytes)
+    $pBase: EspGpt
+    $pBase +: 1024
+    $work: 16384
+    prepare $pBase, $work
+    call Crc32(=)
+    espPri64.crc: $counter
+
+    // primary header at byte 512
+    $pBase: EspGpt
+    $pBase +: 512
+    espPri64.buffer: $pBase
+    espPri64.start: 1
+    $value: espPri64.totalSectors
+    $value--
+    espPri64.length: $value
+    espPri64.count: 2
+    call GptHeader(=)
+
+    // backup header: own LBA = last sector, other = 1, entries = 33 sectors before the end
+    $pBase: EspBak
+    espPri64.buffer: $base
+    $value: espPri64.totalSectors
+    $value--
+    espPri64.start: $value
+    espPri64.length: 1
+    $value -: 32
+    espPri64.count: $value
+    call GptHeader(=)
+}
+
+// Random: fills EspRandom with 48 random bytes from /dev/urandom. Without it: bytes made from the disk size (still unique enough per disk size).
+public methode Random(base, work, temp, value, unit, index, counter){
+    $pBase: "/dev/urandom"
+    prepare 0, 0, $base
+    call Sys.Open(=)
+    goto_flag carry Opened
+
+    $pBase: EspRandom
+    $work: 0
+    $value: espPri64.totalSectors
+    $value |: 0x1234567800000000
+    $unit: 8
+    prepare $pBase, $work, $value, $unit
+    call PutN(=)
+    return
+
+    ->Opened
+        espPri64.number: $counter@Fd
+        $base: espPri64.number
+        $pTemp: EspRandom
+        $work: 48
+        prepare $base, $temp, $work call Sys.ReadFull(=)
+
+        $base: espPri64.number
+        prepare $base
+        call Sys.Close(=)
+}
+
+// Build: fills EspMeta, EspGpt and EspBak. Before: EspFile holds the .efi file, espPri64.fileSize = its size,
+// espPri64.totalSectors = size of the target in sectors.
+public methode Build(base, work, temp, value, unit, index, counter){
+    $work: espPri64.fileSize
+    $work +: 511
+    $work >>: 9
+    espPri64.fileSectors: $work
+
+    call Random(=)
+    call BootSector(=)
+
+    // both FATs (the second one starts at sector 32 + 1024)
+    prepare $work: 16384 call FatTable(=)
+    prepare $work: 540672 call FatTable(=)
+
+    // root directory (cluster 2, sector 2080 = byte 1064960): volume label and the directory EFI
+    espPri64.length: 0
+    prepare $work: 1064960, $pTemp: "IBYT BOOT  ", $unit: 8, $value: 0 call Dir(=)
+    prepare $work: 1064992, $pTemp: "EFI        ", $unit: 16, $value: 3 call Dir(=)
+
+    // directory EFI (cluster 3): ".", ".." and BOOT
+    prepare $work: 1065472, $pTemp: ".          ", $unit: 16, $value: 3 call Dir(=)
+    prepare $work: 1065504, $pTemp: "..         ", $unit: 16, $value: 0 call Dir(=)
+    prepare $work: 1065536, $pTemp: "BOOT       ", $unit: 16, $value: 4 call Dir(=)
+
+    // directory BOOT (cluster 4): ".", ".." and the file BOOTX64.EFI (cluster 5)
+    prepare $work: 1065984, $pTemp: ".          ", $unit: 16, $value: 4 call Dir(=)
+    prepare $work: 1066016, $pTemp: "..         ", $unit: 16, $value: 3 call Dir(=)
+    $value: espPri64.fileSize
+    espPri64.length: $value
+    prepare $work: 1066048, $pTemp: "BOOTX64 EFI", $unit: 32, $value: 5 call Dir(=)
+
+    call Gpt(=)
+}
